@@ -1,0 +1,7 @@
+.env
+marico.db
+marico.db-*
+__pycache__/
+.pytest_cache/
+tests/last_run_report.json
+.venv/
