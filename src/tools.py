@@ -426,6 +426,30 @@ _ALIASES = {
 _STOP = {"ka", "ki", "ke", "wala", "wali", "wale", "the", "of", "a", "pack", "packet", "bottle", "piece",
          "pieces", "dabba", "and", "aur", "marico"}
 _PACK_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|l|ltr|litre|liter|litres|liters|g|gm|gms|gram|grams|kg|kilo)\b")
+# Pack sizes as speech recognition may write them in Hindi script (digits may be Devanagari too).
+_PACK_SPOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(एमएल|मिली|मि\.ली\.|लीटर|लिटर|ग्राम|किलो|किग्रा|ml|l|ltr|litre|liter|litres|liters|g|gm|gms|gram|grams|kg|kilo)(?![a-z])", re.IGNORECASE)
+_SPOKEN_UNITS = {"एमएल": "ml", "मिली": "ml", "मि.ली.": "ml", "लीटर": "litre", "लिटर": "litre", "ग्राम": "g",
+                 "किलो": "kg", "किग्रा": "kg"}
+
+
+def _packs_said_in_call(session_id: str) -> set | None:
+    """Pack sizes the retailer or the agent has actually said aloud in this call. None when there is no
+    transcript (tools called directly, e.g. tests), in which case the check is skipped."""
+    rows = db.query("SELECT role, content FROM call_turns WHERE session_id=? AND role IN ('retailer','agent')",
+                    (session_id,))
+    if not any(r["role"] == "retailer" for r in rows):
+        return None
+    said = set()
+    for r in rows:
+        for num, unit in _PACK_SPOKEN_RE.findall(r["content"]):
+            unit = _SPOKEN_UNITS.get(unit, unit.lower())
+            try:
+                pb = pack_base(f"{float(num)} {unit}")
+            except ValueError:
+                pb = None
+            if pb:
+                said.add(pb)
+    return said
 
 
 def _norm_tokens(text: str) -> list[str]:
@@ -445,9 +469,20 @@ def search_sku_and_stock(session_id: str, query: str, requested_qty: float | Non
     products = db.query("SELECT * FROM Product_Master")
     hist = _history(s["retailer_id"])
 
+    said = _packs_said_in_call(session_id)
+    unsaid_note = ("The retailer has not said a pack size in this call. Do not pick one: ask which pack "
+                   "they want (offer the one they bought before first).")
+
     direct = [p for p in products if p["SKU_ID"].lower() == q.lower()]
     if direct:
-        card = _sku_card(direct[0], s["distributor_id"], hist.get(direct[0]["SKU_ID"]))
+        p0 = direct[0]
+        siblings = [p for p in products if p["Product_Name"] == p0["Product_Name"]]
+        if said is not None and len(siblings) > 1 and pack_base(p0["Pack_Size"]) not in said:
+            cards = [_sku_card(p, s["distributor_id"], hist.get(p["SKU_ID"]))
+                     for p in sorted(siblings, key=lambda p: (p["SKU_ID"] not in hist, p["SKU_ID"]))]
+            return {"ok": True, "query": q, "is_ambiguous": True, "instruction": unsaid_note, "notes": [unsaid_note],
+                    "candidates": cards}
+        card = _sku_card(p0, s["distributor_id"], hist.get(p0["SKU_ID"]))
         _record_unmet_demand(s, card, requested_qty)
         return {"ok": True, "query": q, "is_ambiguous": False, "candidates": [card]}
 
@@ -483,6 +518,10 @@ def search_sku_and_stock(session_id: str, query: str, requested_qty: float | Non
     cands = [p for sc, p in scored if sc == best]
 
     notes = []
+    if q_pack and said is not None and q_pack not in said:
+        # The model added a pack size nobody said ("chhoti bottle" became "500 ml"): don't narrow on it.
+        notes.append(unsaid_note)
+        q_pack = None
     if q_pack:
         exact = [p for p in cands if pack_base(p["Pack_Size"]) == q_pack]
         if exact:
@@ -805,14 +844,30 @@ def _order_payload(o: dict, retailer_name: str | None = None) -> dict:
 
 
 # --------------------------------------------------------------------------- tool 9 (added)
-def end_call(session_id: str, outcome: str, summary: str = "") -> dict:
-    """Close the call (in Phase 3 this hangs up the phone line)."""
+def end_call(session_id: str, outcome: str, summary: str = "", discard_cart: bool = False) -> dict:
+    """Close the call (in Phase 3 this hangs up the phone line).
+
+    Refuses to close while the cart holds items that were never ordered: the model must either place
+    the order (finalize_order) or say so and pass discard_cart=True. This stops the agent from telling a
+    retailer "your order is confirmed" when nothing was placed.
+    """
     s = _session(session_id)
     if s is None:
         return _err("UNKNOWN_SESSION", "No such call session.")
     outcome = (outcome or "OTHER").upper()
     if outcome not in CALL_OUTCOMES:
         outcome = "OTHER"
+    active = s["status"] == "ACTIVE"
+    if active and not s["order_id"] and s["cart"] and not discard_cart:
+        if s["readback_version"] == s["cart_version"] and s["user_turn"] > (s["readback_user_turn"] or 0):
+            hint = ("The order was read back and the retailer has replied. If they said yes, call "
+                    "finalize_order(explicit_confirmation=true) now, then end_call.")
+        else:
+            hint = "Call read_back_order, read it to the retailer and get their yes before finalize_order."
+        return _err("ORDER_NOT_PLACED",
+                    "No order has been placed, so do not tell the retailer it is confirmed. " + hint +
+                    " If the retailer does not want the order, say so and call end_call with discard_cart=true.",
+                    cart=cart_view(s))
     # Facts in the database win over what the model says happened.
     if s["order_id"]:
         outcome = "ORDER_PLACED"
@@ -821,7 +876,7 @@ def end_call(session_id: str, outcome: str, summary: str = "") -> dict:
     elif s["identity_verified"] == state.WRONG_PERSON:
         outcome = "WRONG_PERSON"
     elif outcome == "ORDER_PLACED":
-        outcome = "OTHER"  # no order exists, so the model cannot claim one
+        outcome = "OTHER"
     if s["status"] != "DNC":
         state.update(session_id, status="ENDED", outcome=outcome, ended_at=_now())
     if summary:

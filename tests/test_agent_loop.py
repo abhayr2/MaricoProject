@@ -258,3 +258,26 @@ def test_retry_delay_parsing():
     assert _retry_delay_s(Exception("... 'retryDelay': '37s' ...")) == 38
     assert _retry_delay_s(Exception("429 generic")) == 60
     assert _retry_delay_s(Exception("GenerateRequestsPerDayPerProjectPerModel")) == 3600
+
+
+def test_waits_out_a_503_spike_on_every_model(fresh_db, monkeypatch):
+    """--repeat 3 run: 40/57 runs died with 'All Gemini models failed ... 503 high demand'."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("src.agent.time.time", lambda: clock["t"])
+    monkeypatch.setattr("src.agent.time.sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+
+    class Models(FakeModels):
+        n = 0
+
+        def generate_content(self, model, contents, config):
+            Models.n += 1
+            if Models.n <= 4:  # both models fail twice each
+                raise Overloaded("503 UNAVAILABLE: This model is currently experiencing high demand")
+            return super().generate_content(model, contents, config)
+
+    client = FakeClient([])
+    client.models = Models([[say("Ji boliye")]])
+    agent = TelecallerAgent(client=client, model="a")
+    agent.models = ["a", "b"]
+    sid, _ = agent.start_call(pick("standard")["retailer_id"])
+    assert agent.send_message(sid, "haan")["reply"] == "Ji boliye"

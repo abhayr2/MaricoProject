@@ -354,6 +354,21 @@ def run_one(agent: TelecallerAgent, sc: Scenario, simulator: bool, sleep: float)
     }
 
 
+def _scenario_name(sid: str) -> str:
+    try:
+        row = db.query_one("SELECT Scenario_Name FROM Call_Scenarios WHERE Scenario_ID=?", (sid,))
+        return row["Scenario_Name"] if row else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_infra_error(exc: Exception) -> bool:
+    """Gemini overloaded / rate-limited / timed out: says nothing about the agent's logic."""
+    text = f"{type(exc).__name__}: {exc}"
+    return any(k in text for k in ("All Gemini models failed", "rate-limited", "503", "UNAVAILABLE", "504",
+                                   "DEADLINE_EXCEEDED", "429", "RESOURCE_EXHAUSTED", "timed out", "Timeout"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help="comma-separated scenario ids, e.g. CS04,CS07")
@@ -361,6 +376,9 @@ def main() -> int:
     ap.add_argument("--simulator", action="store_true", help="LLM plays the retailer")
     ap.add_argument("--model", default=None)
     ap.add_argument("--sleep", type=float, default=0.0, help="seconds between turns (free-tier rate limits)")
+    ap.add_argument("--retry-errors", type=int, default=2,
+                    help="re-run a scenario this many times if Gemini itself fails (503/429/timeout)")
+    ap.add_argument("--error-wait", type=float, default=30.0, help="seconds to wait before such a re-run")
     args = ap.parse_args()
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="marico_scenarios_"))
@@ -371,40 +389,58 @@ def main() -> int:
         if wanted and sc.sid not in wanted:
             continue
         for i in range(args.repeat):
-            db.close()
-            run_db = tmp_dir / f"{sc.sid}_run{i + 1}.db"  # clean slate per run
-            ingest(config.DATA_XLSX, run_db, verbose=False)
-            db.use_database(run_db)
-            try:
-                r = run_one(agent, sc, args.simulator, args.sleep)
-            except Exception as exc:  # report, don't abort the batch
-                r = {"scenario_id": sc.sid, "scenario_name": "", "passed": False, "checks": [],
-                     "error": f"{type(exc).__name__}: {exc}"}
+            for attempt in range(args.retry_errors + 1):
+                db.close()
+                run_db = tmp_dir / f"{sc.sid}_run{i + 1}_a{attempt}.db"  # clean slate per run
+                ingest(config.DATA_XLSX, run_db, verbose=False)
+                db.use_database(run_db)
+                try:
+                    r = run_one(agent, sc, args.simulator, args.sleep)
+                    break
+                except Exception as exc:  # report, don't abort the batch
+                    infra = _is_infra_error(exc)
+                    r = {"scenario_id": sc.sid, "scenario_name": _scenario_name(sc.sid), "passed": False, "checks": [],
+                         "status": "ERROR" if infra else "FAIL", "error": f"{type(exc).__name__}: {exc}"}
+                    if not infra or attempt == args.retry_errors:
+                        break
+                    print(f"{sc.sid} run {i + 1}: Gemini unavailable ({str(exc)[:70]}); "
+                          f"retrying in {args.error_wait:.0f}s")
+                    time.sleep(args.error_wait)
+            r.setdefault("status", "PASS" if r["passed"] else "FAIL")
             r["run"] = i + 1
             results.append(r)
-            mark = "PASS" if r["passed"] else "FAIL"
-            print(f"{sc.sid} run {i + 1}: {mark}  {r.get('scenario_name', '')}")
+            print(f"{sc.sid} run {i + 1}: {r['status']}  {r.get('scenario_name', '')}")
             for c in r.get("checks", []):
                 if not c["passed"]:
                     print(f"      x {c['check']}: {c['detail']}")
             if r.get("error"):
-                print(f"      ! {r['error']}")
+                print(f"      ! {r['error'][:300]}")
 
     db.close()
     shutil.rmtree(tmp_dir, ignore_errors=True)
     REPORT.write_text(json.dumps({"model": agent.model, "simulator": args.simulator, "results": results},
                                  indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-    print("\n" + "-" * 60)
-    print(f"{'Scenario':<9}{'Name':<30}{'Pass rate':>10}")
+    print("\n" + "-" * 72)
+    print(f"{'Scenario':<9}{'Name':<30}{'Passed':>8}{'Failed':>8}{'API err':>9}")
     by_id: dict[str, list[dict]] = {}
     for r in results:
         by_id.setdefault(r["scenario_id"], []).append(r)
     for sid, rs in by_id.items():
-        n = sum(r["passed"] for r in rs)
-        print(f"{sid:<9}{rs[0].get('scenario_name', '')[:28]:<30}{n}/{len(rs):>3}")
-    total = sum(r["passed"] for r in results)
-    print("-" * 60 + f"\nTOTAL {total}/{len(results)} passed.  Report: {REPORT}")
-    return 0 if total == len(results) else 1
+        cnt = {k: sum(r["status"] == k for r in rs) for k in ("PASS", "FAIL", "ERROR")}
+        print(f"{sid:<9}{rs[0].get('scenario_name', '')[:28]:<30}{cnt['PASS']:>8}{cnt['FAIL']:>8}{cnt['ERROR']:>9}")
+    n_pass = sum(r["status"] == "PASS" for r in results)
+    n_fail = sum(r["status"] == "FAIL" for r in results)
+    n_err = sum(r["status"] == "ERROR" for r in results)
+    done = n_pass + n_fail
+    rate = f"{100 * n_pass / done:.0f}%" if done else "n/a"
+    print("-" * 72)
+    print(f"Completed runs: {n_pass}/{done} passed ({rate}).  Failed: {n_fail}.  "
+          f"Did not finish (Gemini unavailable): {n_err}.")
+    print(f"Report: {REPORT}")
+    if n_err:
+        print("Re-run the unfinished ones later, e.g. --only " +
+              ",".join(sorted({r['scenario_id'] for r in results if r['status'] == 'ERROR'})))
+    return 0 if n_fail == 0 and n_err == 0 else 1
 
 
 if __name__ == "__main__":

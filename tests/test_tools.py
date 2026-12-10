@@ -357,3 +357,57 @@ def test_ambiguous_search_records_nothing(fresh_db):
     sid = start(pick("standard")["retailer_id"])
     T.search_sku_and_stock(sid, "Saffola Gold", requested_qty=500)
     assert not events(sid, "LOST_SALES_STOCKOUT")  # we don't know which SKU they meant yet
+
+
+# ------------------------------------------------------------- guards added after the --repeat 3 run
+def _cart_with_item(sid):
+    r = T.search_sku_and_stock(sid, "Parachute Coconut Oil 200 ml")
+    sku = r["candidates"][0]["sku_id"]
+    assert T.update_cart(sid, "add", sku, 2)["ok"]
+    return sku
+
+
+def test_end_call_refuses_unplaced_cart(fresh_db):
+    """CS01 run 1: the agent said 'order confirm ho gaya' and hung up without finalize_order."""
+    sid = start(pick("standard")["retailer_id"])
+    _cart_with_item(sid)
+    r = T.end_call(sid, "ORDER_PLACED")
+    assert r["ok"] is False and r["error"] == "ORDER_NOT_PLACED"
+    assert state.get(sid)["status"] == "ACTIVE"          # call is still open
+    # retailer really did drop the order: explicit discard closes it, and no order is claimed
+    r = T.end_call(sid, "NOT_INTERESTED", discard_cart=True)
+    assert r["ok"] and r["outcome"] == "NOT_INTERESTED"
+
+
+def test_end_call_after_finalize_is_fine(fresh_db):
+    sid = start(pick("standard")["retailer_id"])
+    _cart_with_item(sid)
+    T.read_back_order(sid)
+    state.begin_user_turn(sid, False)
+    assert T.end_call(sid, "ORDER_PLACED")["error"] == "ORDER_NOT_PLACED"
+    assert T.finalize_order(sid, True)["ok"]
+    assert T.end_call(sid, "OTHER")["outcome"] == "ORDER_PLACED"
+
+
+def test_search_ignores_pack_size_nobody_said(fresh_db):
+    """CS12 run 1: retailer said 'Parachute ki chhoti bottle', the model searched '... 500 ml' itself."""
+    sid = start(pick("standard")["retailer_id"])
+    state.log_turn(sid, "retailer", "Parachute ki chhoti bottle bhej do, 6 piece")
+    r = T.search_sku_and_stock(sid, "Parachute Coconut Oil 500 ml")
+    assert r["is_ambiguous"] is True
+    assert len({c["sku_id"] for c in r["candidates"]}) > 1
+    assert any("pack size" in n for n in r.get("notes", []))
+
+
+def test_search_keeps_pack_size_the_retailer_said(fresh_db):
+    sid = start(pick("standard")["retailer_id"])
+    state.log_turn(sid, "retailer", "Parachute 500 ml wali 6 bhej do")
+    r = T.search_sku_and_stock(sid, "Parachute Coconut Oil 500 ml")
+    assert r["is_ambiguous"] is False and len(r["candidates"]) == 1
+
+
+def test_search_understands_hindi_script_pack_size(fresh_db):
+    sid = start(pick("standard")["retailer_id"])
+    state.log_turn(sid, "retailer", "पैराशूट 500 एमएल वाली 6 भेज दो")
+    r = T.search_sku_and_stock(sid, "Parachute Coconut Oil 500 ml")
+    assert r["is_ambiguous"] is False

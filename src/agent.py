@@ -95,7 +95,8 @@ TOOL_SCHEMAS: list[dict] = [
     },
     {
         "name": "end_call",
-        "description": "End the call once the conversation is finished.",
+        "description": "End the call once the conversation is finished. Refused while the cart holds items "
+                       "that were never ordered: place the order with finalize_order first.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -103,6 +104,8 @@ TOOL_SCHEMAS: list[dict] = [
                                                        "ESCALATED_TO_HUMAN", "DNC", "WRONG_PERSON",
                                                        "NO_ORDER_INSIGHT_CAPTURED", "OTHER"]},
                 "summary": {"type": "string", "description": "One-line summary for the CRM."},
+                "discard_cart": {"type": "boolean",
+                                 "description": "Only when the retailer decided not to order what is in the cart."},
             },
             "required": ["outcome"],
         },
@@ -120,6 +123,7 @@ TOOL_FUNCS: dict[str, Callable[..., dict]] = {
     "end_call": tools.end_call,
 }
 
+OVERLOAD_COOLDOWN_S = 15.0  # 503 "high demand" spikes usually clear within seconds
 DEFAULT_429_COOLDOWN_S = 60.0  # free-tier limits are mostly per minute; Google usually tells us the exact wait
 
 
@@ -369,7 +373,7 @@ class TelecallerAgent:
         If every model is cooling down, wait for the first one (up to GEMINI_MAX_WAIT_S).
         """
         last_exc: Exception | None = None
-        for _round in range(2):
+        for _round in range(4):
             start = self.models.index(self._session_model.get(session_id, self.model)) \
                 if self._session_model.get(session_id, self.model) in self.models else 0
             tried_any = False
@@ -405,7 +409,10 @@ class TelecallerAgent:
                         if attempt == 0:
                             time.sleep(1.5)
                         else:
-                            print(f"[agent] {model} unavailable ({type(exc).__name__}: {str(exc)[:100]}); "
+                            # Overloaded ("high demand") or timed out twice: rest this model briefly so the
+                            # waiting step below can retry it instead of failing the call outright.
+                            self._cooldown_until[model] = time.time() + OVERLOAD_COOLDOWN_S
+                            print(f"[agent] {model} overloaded ({str(exc)[:80]}); resting it {OVERLOAD_COOLDOWN_S:.0f}s, "
                                   "trying next model")
             # nothing worked this round: wait for the earliest cooldown if it's short enough
             live = [m for m in self.models if m not in self._dead]
