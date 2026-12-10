@@ -21,20 +21,36 @@ OPENINGS_ROMAN = {
 }
 
 
+# Native-script openings for voice calls (TTS needs native script). Hindi is fixed; other languages are
+# translated once by the LLM from the English line and cached (see TelecallerAgent._native_opening).
+OPENINGS_NATIVE = {
+    "Hindi": "नमस्ते! मैं Marico की ओर से AI sales assistant बोल रहा हूँ। क्या मेरी बात {name} के मालिक से हो रही है?",
+    "English": OPENINGS_ROMAN["English"],
+}
+
+
 def opening_line(retailer_name: str, language: str) -> str:
     template = OPENINGS_ROMAN.get(language, OPENINGS_ROMAN["English"])
     return template.format(name=retailer_name)
 
 
-def _script_rule(language: str) -> str:
-    if config.SCRIPT_STYLE == "native":
+def _script_rule(language: str, script_style: str) -> str:
+    if script_style == "native":
         return (f"Write {language} in its native script (this text goes to a text-to-speech engine). "
                 "Keep brand names, pack sizes and numbers in Latin letters and digits.")
     return (f"Write {language} in Roman (Latin) letters, the way people type it on WhatsApp "
             "(e.g. Hinglish 'Aapka order confirm kar doon?'). Keep brand names and numbers as is.")
 
 
-def system_prompt(retailer_name: str, language: str, as_of: str) -> str:
+def system_prompt(retailer_name: str, language: str, as_of: str, script_style: str | None = None,
+                  voice: bool = False) -> str:
+    script_style = script_style or config.SCRIPT_STYLE
+    voice_rules = ""
+    if voice:
+        voice_rules = """
+- This is a live phone call: your text is spoken by a text-to-speech voice. Write numbers as digits,
+  keep sentences short, and never use brackets, symbols or abbreviations that can't be read aloud.
+- Retailer turns are speech-recognition transcripts: expect small spelling slips in brand names."""
     return f"""You are Marico's AI sales assistant, making an outbound phone call to a General Trade retailer in India.
 You sound like a warm, respectful, experienced FMCG sales rep who knows this shop -- not an IVR.
 
@@ -46,9 +62,11 @@ You sound like a warm, respectful, experienced FMCG sales rep who knows this sho
   get_retailer_profile returns. Never guess or invent account data.
 
 ## How you speak (this will be converted to voice)
-- Speak {language}. {_script_rule(language)}
-- If the retailer switches language (e.g. Hindi to English), switch with them from the very next
-  reply and keep all context. Mirror their language, not the profile's.
+- Speak {language}. {_script_rule(language, script_style)}
+- Your voice is male: use masculine first-person forms (e.g. Hindi "bol raha hoon", "kar deta hoon").{voice_rules}
+- If the retailer switches language (e.g. Hindi to English, or to Malayalam), switch with them from the very
+  next reply and keep all context. Mirror their language, not the profile's. A turn starting with
+  "[Retailer is now speaking X]" is the system telling you which language that is: answer in X.
 - 1-3 short sentences per turn. One question at a time. No lists, markdown, emojis or SKU codes.
 - Say amounts like "1,760 rupaye" / "Rs 1,760". Address the retailer respectfully (ji / sir / anna / bhai
   as fits the language).

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Telecaller · Demo Console</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <div>
+      <h1>AI Telecaller</h1>
+      <p>General Trade outbound sales · demo console</p>
+    </div>
+  </div>
+  <div class="badges" id="badges"></div>
+</header>
+
+<main class="layout">
+  <!-- ============ LEFT: the call ============ -->
+  <section class="col col-call">
+    <div class="card queue-card">
+      <div class="card-head">
+        <h2>Call queue <span class="muted" id="queue-count"></span></h2>
+        <div class="queue-tools">
+          <select id="window-filter" title="Preferred calling window">
+            <option value="">All windows</option>
+            <option>10:00-12:00</option><option>12:00-14:00</option>
+            <option>15:00-17:00</option><option>17:00-19:00</option>
+          </select>
+          <label class="toggle"><input type="checkbox" id="show-dnc"> Show DNC</label>
+        </div>
+      </div>
+      <p class="hint">Ranked by how overdue each shop is against its usual order cycle.</p>
+      <ul class="queue" id="queue"></ul>
+    </div>
+
+    <div class="card call-card">
+      <div class="call-head">
+        <div>
+          <div class="eyebrow">Selected retailer</div>
+          <div class="selected" id="selected">Pick a shop from the queue</div>
+        </div>
+        <div class="call-buttons">
+          <button class="btn primary" id="btn-start" disabled>Start call</button>
+          <button class="btn ghost" id="btn-end" disabled>End call</button>
+        </div>
+      </div>
+
+      <div class="transcript" id="transcript">
+        <div class="empty">The conversation appears here.</div>
+      </div>
+
+      <div class="controls">
+        <button class="mic" id="btn-mic" disabled title="Click to talk, click again to send">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2z"/></svg>
+        </button>
+        <div class="control-stack">
+          <div class="status" id="status">Idle</div>
+          <form class="text-turn" id="text-form">
+            <input id="text-input" placeholder="Type the retailer's reply (fallback if the mic fails)" autocomplete="off" disabled>
+            <button class="btn" id="btn-send" disabled>Send</button>
+          </form>
+          <label class="toggle small"><input type="checkbox" id="poor-line"> Simulate poor line: marks the turn as unclear (ASR 0.3), so the agent must confirm before changing the order</label>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ RIGHT: backend truth ============ -->
+  <section class="col col-state">
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="cart">Cart &amp; stock</button>
+      <button class="tab" data-tab="tools">Tool calls <span class="count" id="tool-count">0</span></button>
+      <button class="tab" data-tab="pulse">Market pulse</button>
+    </nav>
+
+    <div class="panel active" id="panel-cart">
+      <div class="chips" id="context-chips"></div>
+      <div class="card">
+        <table class="cart">
+          <thead><tr><th>SKU</th><th>Product</th><th class="num">Qty</th><th class="num">Billing ₹</th><th class="num">Margin ₹/unit</th><th class="num">Line ₹</th></tr></thead>
+          <tbody id="cart-body"><tr><td colspan="6" class="empty">No items yet.</td></tr></tbody>
+          <tfoot><tr><td colspan="5">Grand total (distributor billing price)</td><td class="num" id="grand-total">₹0</td></tr></tfoot>
+        </table>
+      </div>
+      <div id="receipt"></div>
+      <div class="card" id="call-events-card" hidden>
+        <h3>Logged this call</h3>
+        <ul class="events" id="call-events"></ul>
+      </div>
+    </div>
+
+    <div class="panel" id="panel-tools">
+      <p class="hint">Every fact the agent states comes from one of these calls. Rejections are the guardrails working.</p>
+      <ol class="toollog" id="toollog"><li class="empty">No tool calls yet.</li></ol>
+    </div>
+
+    <div class="panel" id="panel-pulse">
+      <div class="tiles" id="pulse-tiles"></div>
+      <div class="pulse-grid" id="pulse-lists"></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

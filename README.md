@@ -16,10 +16,11 @@ python -m venv .venv; .venv\Scripts\activate
 pip install -r requirements.txt
 copy .env.example .env          # then put your GEMINI_API_KEY in .env
 python -m src.ingest            # builds marico.db and checks row counts
-pytest -q                       # 43 rule tests, no API key needed
+pytest -q                       # 64 tests, no API keys needed
 python scripts/check_gemini.py  # ~1 min: which models answer now + one real sample call
 python -m tests.run_scenarios   # all 19 Call_Scenarios against real Gemini
-uvicorn src.api:app --reload    # http://127.0.0.1:8000/docs
+python scripts\check_voice.py   # free edge-tts voices for all 11 languages (+ Sarvam if keyed)
+uvicorn src.api:app --port 8000 # demo console at http://localhost:8000/  (API docs at /docs)
 ```
 
 Useful runner flags: `--only CS04,CS07`, `--repeat 3` (LLMs vary run to run, so check pass *rates*),
@@ -27,6 +28,24 @@ Useful runner flags: `--only CS04,CS07`, `--repeat 3` (LLMs vary run to run, so 
 `--sleep 4` (free-tier rate limits). Results go to `tests/last_run_report.json`.
 
 Re-run `python -m src.ingest` before a demo: confirmed orders reserve stock and DNC requests update flags.
+
+## Voice + demo console (Phases 3 & 4)
+
+Open `http://localhost:8000/` in Chrome or Edge on the same machine (the mic needs `localhost` or HTTPS).
+Pick a shop, **Start call**, then click the mic to talk and click again to send (25 s max per turn).
+Clicking the mic while the agent is speaking cuts it off. The text box is the fallback when the mic or
+room noise is a problem, and **Simulate poor line** forces ASR confidence 0.3 to demo CS18.
+
+* `TTS_PROVIDER=edge` (default) costs nothing; switch to `sarvam` for rehearsal and the real demo.
+  If Sarvam fails mid-call the reply is spoken by edge-tts instead, and if both fail the text still shows.
+* Voice calls make the agent write in native script (Devanagari, Tamil…), because Bulbul pronounces
+  Indic words best that way. The opening line for each language is translated once and cached in `.cache/`.
+* The voice is chosen from the script of each reply, so a switch to English is spoken in English (CS05).
+* Sarvam gives no transcript confidence, only `language_probability`; `asr_confidence` is a proxy built
+  from it (empty transcript = 0). Treat CS18 in voice mode as best-effort and use the toggle to demo it.
+* Language routing: Bulbul v4-flash for hi/en/bn/gu/kn/mr/ta/te, Bulbul v3 for Malayalam and Odia (`od-IN`),
+  edge-tts for Assamese (Bulbul has no Assamese voice). All voices are male, matching the agent's
+  masculine Hindi verb forms.
 
 ## API
 
@@ -36,6 +55,10 @@ Re-run `python -m src.ingest` before a demo: confirmed orders reserve stock and 
 | POST | `/start-call` `{retailer_id}` | Opens a session, returns the greeting |
 | POST | `/chat` `{session_id, message, asr_confidence?}` | One retailer turn → reply, tool calls, cart, CRM events, order |
 | GET | `/session/{id}` | Full state + transcript |
+| POST | `/voice/start-call` `{retailer_id}` | Voice call: greeting text + base64 audio |
+| POST | `/voice/turn` (multipart: `session_id`, `audio` or `text_override`, `simulate_poor_line`) | STT → agent → TTS |
+| POST | `/end-call` `{session_id}` | Hang up from the console |
+| GET | `/market-pulse` | Lost sales, competitor activity, complaints, callbacks, DNC |
 | GET | `/orders`, `/crm-events` | Structured outputs for the distributor OMS / CRM |
 
 ## Business logic (Deliverable C)

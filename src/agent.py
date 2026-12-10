@@ -138,6 +138,24 @@ FALLBACK_REPLY = {
 }
 
 
+_OPENING_CACHE = config.PROJECT_ROOT / ".cache" / "openings.json"
+
+
+def _load_opening_cache() -> dict:
+    try:
+        return json.loads(_OPENING_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_opening_cache(cache: dict) -> None:
+    try:
+        _OPENING_CACHE.parent.mkdir(exist_ok=True)
+        _OPENING_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def run_tool(session_id: str, name: str, args: dict[str, Any] | None) -> dict:
     fn = TOOL_FUNCS.get(name)
     if fn is None:
@@ -164,6 +182,8 @@ class TelecallerAgent:
         self.models = [self.model] + [m for m in config.GEMINI_FALLBACK_MODELS if m != self.model]
         self._session_model: dict[str, str] = {}
         self._cooldown_until: dict[str, float] = {}
+        self._voice_sessions: set[str] = set()
+        self._speaking: dict[str, str] = {}  # language the retailer is speaking now (may differ from profile)
         self._dead: set[str] = set()
         self._history: dict[str, list] = {}
         self._system: dict[str, str] = {}
@@ -173,20 +193,103 @@ class TelecallerAgent:
         self._tools = [types.Tool(function_declarations=decls)]
 
     # ---------------------------------------------------------------- public API
-    def start_call(self, retailer_id: str) -> tuple[str, str]:
+    def start_call(self, retailer_id: str, voice: bool = False) -> tuple[str, str]:
+        """Open a call. voice=True makes the agent write native script (what TTS needs)."""
         opened = tools.open_session(retailer_id)
         if not opened["ok"]:
             raise ValueError(f"{opened['error']}: {opened['message']}")
         sid = opened["session_id"]
         lang = opened["preferred_language"]
-        greeting = prompt.opening_line(opened["retailer_name"], lang)
-        self._system[sid] = prompt.system_prompt(opened["retailer_name"], lang, tools.as_of_date())
+        style = "native" if voice else config.SCRIPT_STYLE
+        if style == "native":
+            greeting = self._native_opening(lang).format(name=opened["retailer_name"])
+        else:
+            greeting = prompt.opening_line(opened["retailer_name"], lang)
+        self._system[sid] = prompt.system_prompt(opened["retailer_name"], lang, tools.as_of_date(),
+                                                 script_style=style, voice=voice)
         self._language[sid] = lang
+        self._speaking[sid] = lang
+        if voice:
+            self._voice_sessions.add(sid)
         self._history[sid] = [types.Content(role="model", parts=[types.Part(text=greeting)])]
         state.log_turn(sid, "agent", greeting)
         return sid, greeting
 
-    def send_message(self, session_id: str, user_text: str, asr_confidence: float | None = None) -> dict:
+    def language(self, session_id: str) -> str:
+        return self._language.get(session_id, "Hindi")
+
+    def _simple_generate(self, prompt_text: str) -> str:
+        """One tool-free generation using the same model failover list. Returns '' on failure."""
+        for model in self.models:
+            if model in self._dead or self._cooldown_until.get(model, 0) > time.time():
+                continue
+            try:
+                resp = self.client.models.generate_content(model=model, contents=prompt_text)
+                return (resp.text or "").strip()
+            except Exception as exc:  # noqa: BLE001
+                code = getattr(exc, "code", None)
+                if code == 404:
+                    self._dead.add(model)
+                elif code == 429:
+                    self._cooldown_until[model] = time.time() + _retry_delay_s(exc)
+                elif code not in (500, 503, 504):
+                    return ""
+        return ""
+
+    def _fix_reply_language(self, reply: str, expected: str) -> str:
+        """Voice calls only: if the reply came back in the wrong language or in Roman letters for an Indic
+        language, rewrite it once. The voice is chosen from the reply's script, so a slip would be spoken
+        by the wrong voice. Keeps the original if the rewrite doesn't fix it."""
+        from . import voice as _voice
+
+        if _voice.reply_language(reply, expected) == expected:
+            return reply
+        script = "plain English" if expected == "English" else f"{expected}, written in {expected}'s native script"
+        rewritten = self._simple_generate(
+            f"Rewrite this phone-call reply from a sales agent in {script}. Keep the meaning exactly: every "
+            "product name, pack size, quantity and rupee amount must stay the same, with numbers as digits and "
+            "brand names in Latin letters. The speaker is a man. Reply with the rewritten text only.\n\n" + reply
+        )
+        if rewritten and _voice.reply_language(rewritten, expected) == expected:
+            print(f"[agent] reply rewritten into {expected} (model answered in the wrong language/script)")
+            return rewritten
+        return reply
+
+    def _native_opening(self, language: str) -> str:
+        """Opening line in native script. Hindi/English are fixed; others are translated once by the LLM
+        (only the shop name is filled in later, so no account data is ever involved) and cached on disk."""
+        if language in prompt.OPENINGS_NATIVE:
+            return prompt.OPENINGS_NATIVE[language]
+        cache = _load_opening_cache()
+        if language in cache:
+            return cache[language]
+        source = prompt.OPENINGS_ROMAN["English"].replace("{name}", "{SHOP}")
+        instruction = (
+            f"Translate this phone greeting into natural spoken {language}, written in {language}'s native script. "
+            "The speaker is a man. Keep the words 'Marico', 'AI' and 'sales assistant' in Latin letters and keep "
+            f"the placeholder {{SHOP}} exactly as it is. Reply with the translated sentence only.\n\n{source}"
+        )
+        try:
+            text = self._simple_generate(instruction)
+            from . import voice as _voice  # local import: voice is optional for text mode
+
+            if "{SHOP}" in text and _voice.reply_language(text.replace("{SHOP}", ""), language) == language:
+                template = text.replace("{SHOP}", "{name}")
+                cache[language] = template
+                _save_opening_cache(cache)
+                return template
+        except Exception as exc:  # noqa: BLE001
+            print(f"[agent] could not generate a {language} opening ({exc}); using the Roman one")
+        return prompt.OPENINGS_ROMAN.get(language, prompt.OPENINGS_ROMAN["English"])
+
+    def speaking(self, session_id: str) -> str:
+        return self._speaking.get(session_id, self.language(session_id))
+
+    def send_message(self, session_id: str, user_text: str, asr_confidence: float | None = None,
+                     spoken_language: str | None = None) -> dict:
+        """spoken_language: what speech recognition (or the typed text) says the retailer is speaking.
+        A change is announced to the model, and in voice calls a reply in the wrong language/script is
+        rewritten, because the voice is chosen from the reply's script."""
         if session_id not in self._history:
             raise KeyError(f"Unknown or expired session {session_id}")
         s = state.get(session_id)
@@ -197,6 +300,10 @@ class TelecallerAgent:
         state.begin_user_turn(session_id, low)
         state.log_turn(session_id, "retailer", user_text + (f"  [asr={asr_confidence:.2f}]" if low else ""))
         text = f"[ASR_LOW_CONFIDENCE] {user_text}" if low else user_text
+        if spoken_language and not low and spoken_language != self.speaking(session_id):
+            self._speaking[session_id] = spoken_language
+            script = "" if spoken_language == "English" else f" in {spoken_language} script"
+            text = f"[Retailer is now speaking {spoken_language}. Reply in {spoken_language}{script}.] {text}"
 
         contents = self._history[session_id]
         contents.append(types.Content(role="user", parts=[types.Part(text=text)]))
@@ -231,6 +338,12 @@ class TelecallerAgent:
             reply = last_text or (GOODBYE if ended else
                                   FALLBACK_REPLY.get(self._language.get(session_id, ""), FALLBACK_REPLY["English"]))
             contents.append(types.Content(role="model", parts=[types.Part(text=reply)]))
+        elif session_id in self._voice_sessions:
+            fixed = self._fix_reply_language(reply, self.speaking(session_id))
+            if fixed != reply:
+                reply = fixed
+                if contents and contents[-1].role == "model":  # the model "said" what the retailer heard
+                    contents[-1] = types.Content(role="model", parts=[types.Part(text=fixed)])
         state.log_turn(session_id, "agent", reply)
         return self._result(session_id, reply, calls_made, call_ended=ended)
 

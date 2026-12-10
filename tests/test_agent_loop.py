@@ -19,7 +19,7 @@ class FakeModels:
         self.script = list(script)  # each item = list of Parts for one model response
         self.calls = []
 
-    def generate_content(self, model, contents, config):
+    def generate_content(self, model, contents, config=None):
         self.calls.append({"contents": list(contents), "config": config})
         parts = self.script.pop(0)
         return types.GenerateContentResponse(

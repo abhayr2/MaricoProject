@@ -42,3 +42,12 @@ ASR_CONFIDENCE_THRESHOLD = float(os.getenv("ASR_CONFIDENCE_THRESHOLD", "0.6"))
 RESERVE_STOCK_ON_ORDER = os.getenv("RESERVE_STOCK_ON_ORDER", "true").lower() == "true"
 
 MAX_TOOL_ROUNDS_PER_TURN = int(os.getenv("MAX_TOOL_ROUNDS_PER_TURN", "8"))
+
+# ---- Voice (Phase 3) ----
+SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "")
+STT_PROVIDER = os.getenv("STT_PROVIDER", "sarvam").lower()      # sarvam | mock (typed turns only)
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge").lower()        # edge (free, dev) | sarvam | none
+SARVAM_STT_MODEL = os.getenv("SARVAM_STT_MODEL", "saaras:v4")
+SARVAM_STT_MODE = os.getenv("SARVAM_STT_MODE", "transcribe")
+SARVAM_V4_SPEAKER = os.getenv("SARVAM_V4_SPEAKER", "shubh_enhi_ads")  # bulbul:v4-flash default, male
+SARVAM_V3_SPEAKER = os.getenv("SARVAM_V3_SPEAKER", "shubh")           # bulbul:v3 (Malayalam, Odia), male

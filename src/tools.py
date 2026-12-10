@@ -132,6 +132,8 @@ def cart_view(session: dict) -> dict:
                 "selling_unit": p["Selling_Unit"],
                 "quantity": qty,
                 "unit_billing_price_inr": price,
+                "mrp_inr": p["MRP_INR"],
+                "retailer_margin_per_unit_inr": p["MRP_INR"] - p["Distributor_Billing_Price_INR"],
                 "line_total_inr": line_total,
             }
         )
@@ -833,15 +835,78 @@ def session_snapshot(session_id: str) -> dict:
     if s is None:
         return _err("UNKNOWN_SESSION", "No such call session.")
     order = db.query_one("SELECT * FROM orders WHERE order_id=?", (s["order_id"],)) if s["order_id"] else None
+    r = _retailer(s["retailer_id"])
     return {
         "session_id": session_id,
         "retailer_id": s["retailer_id"],
+        "retailer": {"name": r["Retailer_Name"], "city": r["City"], "language": r["Preferred_Language"],
+                     "contact_id": r["Synthetic_Contact_ID"]},
         "distributor_id": s["distributor_id"],
         "identity_verified": {1: True, 0: None, -1: False}[s["identity_verified"]],
+        "readback_done": bool(s["cart"]) and s["readback_version"] == s["cart_version"],
         "status": s["status"],
         "outcome": s["outcome"],
         "cart": cart_view(s),
         "cart_version": s["cart_version"],
         "crm_events": db.query("SELECT * FROM crm_events WHERE session_id=? ORDER BY event_id", (session_id,)),
         "final_order": _order_payload(order) if order else None,
+    }
+
+
+def get_dnc_retailers() -> list[dict]:
+    """For the console's 'show DNC' toggle: shown with a badge, never dialled."""
+    rows = db.query(
+        """SELECT m.Retailer_ID, m.Retailer_Name, m.City, m.Preferred_Language, p.Preferred_Calling_Window
+           FROM Retailer_Master m JOIN Retailer_Preferences p USING (Retailer_ID)
+           WHERE p.Do_Not_Call_Flag = 'Yes' ORDER BY m.Retailer_ID"""
+    )
+    return [{"retailer_id": r["Retailer_ID"], "retailer_name": r["Retailer_Name"], "city": r["City"],
+             "language": r["Preferred_Language"], "calling_window": r["Preferred_Calling_Window"],
+             "do_not_call": True} for r in rows]
+
+
+def market_pulse() -> dict:
+    """Field intelligence gathered by calls: lost sales, competitor activity, complaints, callbacks, DNC."""
+    ev = db.query(
+        """SELECT e.*, m.Retailer_Name, m.City, pm.Product_Name, pm.Pack_Size, pm.Distributor_Billing_Price_INR AS price
+           FROM crm_events e
+           JOIN Retailer_Master m ON m.Retailer_ID = e.retailer_id
+           LEFT JOIN Product_Master pm ON pm.SKU_ID = e.sku_id
+           ORDER BY e.event_id DESC"""
+    )
+
+    def pick(*types_):
+        return [e for e in ev if e["event_type"] in types_]
+
+    lost = []
+    for e in pick("LOST_SALES_STOCKOUT"):
+        short = (e["requested_qty"] - max(e["available_qty"] or 0, 0)) if e["requested_qty"] else None
+        lost.append({
+            "retailer": f"{e['Retailer_Name']}, {e['City']}", "sku_id": e["sku_id"],
+            "product": f"{e['Product_Name']} {e['Pack_Size']}", "requested_qty": e["requested_qty"],
+            "available_qty": e["available_qty"], "short_units": short,
+            "lost_value_inr": round(short * e["price"], 2) if short and e["price"] else None,
+            "at": e["created_at"],
+        })
+
+    def brief(rows):
+        return [{"retailer": f"{e['Retailer_Name']}, {e['City']}", "type": e["event_type"], "notes": e["notes"],
+                 "callback_time": e["callback_time"], "at": e["created_at"]} for e in rows]
+
+    orders = db.query("SELECT COUNT(*) n, COALESCE(SUM(total_billing_value_inr),0) v FROM orders")[0]
+    sessions = db.query("SELECT outcome, COUNT(*) n FROM call_sessions WHERE outcome IS NOT NULL GROUP BY outcome")
+    return {
+        "summary": {
+            "calls_with_outcome": sum(r["n"] for r in sessions),
+            "outcomes": {r["outcome"]: r["n"] for r in sessions},
+            "orders": orders["n"],
+            "order_value_inr": orders["v"],
+            "lost_sales_value_inr": round(sum(x["lost_value_inr"] or 0 for x in lost), 2),
+        },
+        "lost_sales": lost,
+        "competitor_insights": brief(pick("MARKET_INSIGHT")),
+        "complaints_escalations": brief(pick("COMPLAINT", "HUMAN_ESCALATION")),
+        "callbacks": brief(pick("CALLBACK_SCHEDULED")),
+        "dnc_updates": brief(pick("DNC_REQUEST")),
+        "discount_requests": brief(pick("DISCOUNT_INQUIRY")),
     }
